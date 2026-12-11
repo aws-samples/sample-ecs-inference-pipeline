@@ -454,7 +454,7 @@ pytest tests/ -v
 
 - **Why intelligent routing:** Running all requests through a 70B model wastes ~13× the compute cost on tasks a 7B model handles equally well. The Router Lambda adds a lightweight classification layer: prompt length, maxTokens, explicit override that routes each request to the right-sized model in under 10ms at effectively zero cost (Lambda free tier covers millions of invocations). Borderline cases include prompts of 500–2,000 chars, maxTokens ≤ 1,024, and no explicit override. For these, the router falls back to a fast Bedrock model (Nova Micro or Haiku) for semantic classification. In practice, this routing strategy saves 60–80% on compute costs compared to routing everything through the large tier.
 
-- **Why ECS Managed Instances over Fargate or self-managed EC2:** Fargate doesn't support GPU workloads. Self-managed EC2 requires maintaining GPU-optimized AMIs with pre-configured NVIDIA drivers and Docker GPU runtimes. You also need to configure ECS agents and build custom health checks for hardware failures. With ECS Managed Instance, you get GPU access with Fargate-like operational simplicity: AMI management, ECS agent configuration, and GPU auto-repair are all handled by the service at baseline EC2 pricing with zero control-plane fees.
+- **Why ECS Managed Instances over Fargate or self-managed EC2:** Fargate doesn't support GPU workloads. Self-managed EC2 requires maintaining GPU-optimized AMIs with pre-configured NVIDIA drivers and Docker GPU runtimes. You also need to configure ECS agents and build custom health checks for hardware failures. With ECS Managed Instances, you get GPU access with Fargate-like operational simplicity: AMI management, ECS agent configuration, and GPU auto-repair are handled by the service. ECS Managed Instances charges a management fee in addition to the underlying EC2 instance pricing.
 
 - **Why g6e over g5:** The g6e family with NVIDIA L40S GPUs provides 48 GB VRAM per GPU, versus 24 GB on the g5's A10G. That extra headroom accommodates larger KV caches for continuous batching, supports longer sequence lengths without truncation, and allows mid-size models (8B–13B) to run unquantized where g5 would require quantization or multi-GPU. The g6e.48xlarge's 8× L40S (384 GB aggregate VRAM) also makes it the natural fit for tensor-parallel 70B inference.
 
@@ -468,12 +468,12 @@ A scheduled Lambda computes this per tier and publishes it as a custom CloudWatc
 
 - **Deployment circuit breaker:** GPU workloads have cold starts of 5-20 minutes (image pull + model download + engine initialization). Without a circuit breaker, a bad deployment (misconfigured environment variable, incompatible model format, OOM during load) cycles through failing tasks indefinitely, burning expensive GPU instance time.
 
-- **Scale-to-Zero and Cold-Start Trade-offs:** Setting MinTaskCount=0 means no GPU instances run when queues are empty. This is the single largest cost lever, as a g6e.48xlarge left running costs approximately $320/day. However, scale-to-zero means cold starts when the first request arrives after an idle period.
+- **Scale-to-Zero and Cold-Start Trade-offs:** Setting MinTaskCount=0 means no GPU instances run when queues are empty. This is the single largest cost lever, as a g6e.48xlarge left running for 24 hours costs approximately $779.55/day, including the ECS Managed Instances management fee (see Cost Considerations for pricing assumptions). However, scale-to-zero means cold starts when the first request arrives after an idle period.
 Observed cold-start times:
 •	Small tier (g6e.xlarge + Mistral-7B): ~7 minutes
 •	Large tier (g6e.48xlarge + Llama-2-70B): ~15-20 minutes
 Mitigations:
-- *Keep MinTaskCount=1* for latency-sensitive tiers. Cost: ~$24/day for g6e.xlarge, ~$320/day for g6e.48xlarge. Eliminates cold starts entirely.
+- *Keep MinTaskCount=1* for latency-sensitive tiers. Estimated cost for 24 hours of continuous operation: ~$48.15/day for g6e.xlarge and ~$779.55/day for g6e.48xlarge, including ECS Managed Instances management fees. This avoids scale-from-zero cold starts.
 - *Scheduled scaling*: Keep instances warm during expected traffic hours and scale to zero during off-hours. For example, configure the small tier to maintain MinTaskCount=1 Monday through Friday 8am-6pm, and scale to zero on evenings and weekends. This reduces warm time from 168 hours/week to approximately 50 hours/week (roughly 70% savings compared to always-warm) while avoiding cold starts during business hours.
 - *AWQ quantization* reduces model weight size (Mistral-7B from ~14 GB to 3.9 GB), directly reducing the time to load weights into VRAM.
 - *Pre-bake small models into the container image* For models under 10 GB (like Mistral-7B-AWQ at 3.9 GB), including weights in the image eliminates the runtime download step. The trade-off is a larger image to pull.
@@ -482,17 +482,37 @@ Mitigations:
 
 ## Cost Considerations
 
+Pricing estimates as of December 11, 2026, for Linux
+On-Demand instances in US West (Oregon), `us-west-2`.
+All prices are in USD per instance.
+
 | | Small Tier | Large Tier |
 |---|---|---|
-| Instance | g6e.xlarge (~$1.01/hr) | g6e.48xlarge (~$13.35/hr) |
+| Instance | g6e.xlarge | g6e.48xlarge |
+| EC2 On-Demand (/hr) | $1.86100 | $30.13118 |
+| ECS MI management fee (/hr) | $0.14516 | $2.35023 |
+| Total (/hr) | $2.00616 | $32.48141 |
+| Estimated cost (24 hours) | $48.15 | $779.55 |
 | GPUs | 1× L40S (48 GB) | 8× L40S (384 GB) |
 | Scale-in cooldown | 300s | 600s |
 | Scale-in eval periods | 5 (5 min) | 10 (10 min) |
 
-- **Scale-to-zero** on both tiers — no GPU costs when queues are empty
+ECS Managed Instances charges a management fee in
+addition to EC2 instance pricing. Effective July 1,
+2026, management fees for G-series instances were
+reduced by 35%.
+
+For current regional rates, see:
+- [Amazon EC2 On-Demand Pricing](https://aws.amazon.com/ec2/pricing/on-demand/)
+- [Amazon ECS Managed Instances Pricing](https://aws.amazon.com/ecs/managed-instances/pricing/)
+
+Daily estimates assume 24 hours of continuous operation
+and exclude storage, networking, and other AWS service
+charges.
+
+- **Scale-to-zero** on both tiers — no GPU instance charges once idle instances are terminated
 - **Routing saves 60–80%** — most requests handled by the cheap small tier
-- **Zero control-plane fees** — unlike EKS ($0.10/hr per cluster)
-- **Compute Savings Plans** — up to 37% reduction for steady-state workloads
+- **Compute Savings Plans** — potential savings for steady-state workloads, depending on commitment and eligibility
 - **ECR lifecycle policies** — auto-expire old images (~8 GB each)
 
 ## Cleanup
